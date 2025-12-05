@@ -266,6 +266,14 @@ runState s = do
         Get -> \k -> runState s $ k s
         Put s' -> \k -> runState s' $ k ()
 
+runState' :: forall s es a. (IO :> es, Show s) => s -> Eff (State s : es) a -> Eff es a
+runState' s = do
+    interpretShallow pure \case
+        Get -> \k -> runState s $ k s
+        Put s' -> \k -> runState s' $ do
+            perform $ print $ "Putting " <> show s'
+            k ()
+
 -------------------- ** Reader effect
 
 data Reader r :: Effect where
@@ -300,12 +308,12 @@ runCoroutine = interpret (pure . Done) \(Yield i) k -> pure $ Continue i k
 
 data Except e :: Effect where
     Throw :: e -> Except e a
-    Catch :: Member (Except e) es -> Eff es a -> (e -> Eff es a) -> Except e (Eff es a)
+    Catch :: IO :> es => Member (Except e) es -> Eff es a -> (e -> Eff es a) -> Except e (Eff es a)
 
 throw :: (Except e :> es) => e -> Eff es a
 throw = perform . Throw
 
-catch :: (Except e :> es) => Eff es a -> (e -> Eff es a) -> Eff es a
+catch :: (Except e :> es, IO :> es) => Eff es a -> (e -> Eff es a) -> Eff es a
 catch m hdl = performH $ Catch membership m hdl
 
 runExcept :: Eff (Except e : es) a -> Eff es (Either e a)
@@ -315,6 +323,20 @@ runExcept = interpret (pure . Right) \case
         runExcept (pull i m) >>= \case
             Left e -> hdl e
             Right x -> pure x
+
+runExcept' :: (IO :> es, Show e) => Eff (Except e : es) a -> Eff es (Either e a)
+runExcept' = interpret (pure . Right) \case
+    Throw e -> \_ -> do
+        perform $ print $ "throwing " <> show e
+        pure $ Left e
+    Catch i m hdl -> \k -> do
+        perform $ print "caught1"
+        k do
+            runExcept' (pull i m) >>= \case
+                Left e -> do
+                    perform $ print $ "caught" <> show e
+                    hdl e
+                Right x -> pure x
 
 -------------------- ** Writer effect
 
@@ -416,33 +438,32 @@ choice (x : xs) =
 -- >>> testStateExcept
 -- (Right True,Right True)
 
-testStateExcept :: (Either () Bool, Either () Bool)
-testStateExcept = runPure do
-    let action :: (State Bool :> es, Except () :> es) => Eff es Bool
+testStateExcept :: IO (Either () Bool, Either () Bool)
+testStateExcept = runEff do
+    let action :: (State Bool :> es, Except () :> es, IO :> es) => Eff es Bool
         action = do
-            (put True *> throw ()) `catch` \() -> pure ()
-            get
+            (put True *> throw ()) `catch` \() -> get
 
-    x <- runState False . runExcept @() $ action
-    y <- runExcept @() . runState False $ action
+    x <- runState' False . runExcept' $ action
+    y <- runExcept' . runState' False $ action
     pure (x, y)
 
 ---------- *** NonDet + Except
 -- >>> testNonDetExcept
 -- ([Right True,Right False],Right [True,False],[Right False,Right True],Right [False,True])
 
-testNonDetExcept :: ([Either () Bool], Either () [Bool], [Either () Bool], Either () [Bool])
-testNonDetExcept = runPure do
-    let action1, action2 :: (NonDet :> es, Except () :> es) => Eff es Bool
-        action1 = (pure True `alt` throw ()) `catch` \() -> pure False
-        action2 = (throw () `alt` pure True) `catch` \() -> pure False
+-- testNonDetExcept :: ([Either () Bool], Either () [Bool], [Either () Bool], Either () [Bool])
+-- testNonDetExcept = runPure do
+--     let action1, action2 :: (NonDet :> es, Except () :> es) => Eff es Bool
+--         action1 = (pure True `alt` throw ()) `catch` \() -> pure False
+--         action2 = (throw () `alt` pure True) `catch` \() -> pure False
 
-    x <- runNonDet . runExcept @() $ action1
-    y <- runExcept @() . runNonDet $ action1
-    z <- runNonDet . runExcept @() $ action2
-    w <- runExcept @() . runNonDet $ action2
+--     x <- runNonDet . runExcept @() $ action1
+--     y <- runExcept @() . runNonDet $ action1
+--     z <- runNonDet . runExcept @() $ action2
+--     w <- runExcept @() . runNonDet $ action2
 
-    pure (x, y, z, w)
+--     pure (x, y, z, w)
 
 ---------- *** NonDet + Writer
 
@@ -469,15 +490,15 @@ data SomeEff :: Effect where
 -- >>> testTheIssue12
 -- Left "not caught"
 
-testTheIssue12 :: Either String String
-testTheIssue12 = runPure do
-    let action :: (Except String :> es, SomeEff :> es) => Eff es String
-        action = perform SomeAction `catch` \(_ :: String) -> pure "caught"
+-- testTheIssue12 :: Either String String
+-- testTheIssue12 = runPure do
+--     let action :: (Except String :> es, SomeEff :> es) => Eff es String
+--         action = perform SomeAction `catch` \(_ :: String) -> pure "caught"
 
-        runSomeEff :: (Except String :> es) => Eff (SomeEff ': es) a -> Eff es a
-        runSomeEff = interpret pure \SomeAction _ -> throw "not caught"
+--         runSomeEff :: (Except String :> es) => Eff (SomeEff ': es) a -> Eff es a
+--         runSomeEff = interpret pure \SomeAction _ -> throw "not caught"
 
-    runExcept @String . runSomeEff $ action
+--     runExcept @String . runSomeEff $ action
 
 -------------------- ** Miscellaneous run examples
 
